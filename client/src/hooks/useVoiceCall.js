@@ -197,11 +197,53 @@ export default function useVoiceCall({ socket }) {
     setLocalStream(null);
 
     isInCallRef.current = false;
+    isMutedRef.current = false;
+    isDeafenedRef.current = false;
     setIsInCall(false);
     setIsConnecting(false);
+    setIsMuted(false);
+    setIsDeafened(false);
     setIsVideoEnabled(false);
     setCallMode("voice");
   }, [closePeer]);
+
+  // ── Helper to play remote audio & recover from browser autoplay blocks ─────
+  const playRemoteAudio = useCallback((peerId, audio) => {
+    audio.muted = isDeafenedRef.current;
+    audio
+      .play()
+      .then(() => {
+        console.log(`[VoiceCall][Audio] Playback active for peer ${peerId}`);
+      })
+      .catch((err) => {
+        console.warn(
+          `[VoiceCall][Audio] Playback blocked for ${peerId} (${err.name}):`,
+          err.message
+        );
+        if (err.name === "NotAllowedError") {
+          toast("Click anywhere to enable call audio", {
+            id: "voice-autoplay-unlock",
+            icon: "🔊",
+          });
+          const resumeAll = () => {
+            audioElementsRef.current.forEach((el, id) => {
+              el.muted = isDeafenedRef.current;
+              el.play()
+                .then(() => {
+                  console.log(
+                    `[VoiceCall][Audio] Resumed playback for peer ${id} after user interaction`
+                  );
+                })
+                .catch(() => {});
+            });
+            window.removeEventListener("pointerdown", resumeAll);
+            window.removeEventListener("keydown", resumeAll);
+          };
+          window.addEventListener("pointerdown", resumeAll, { once: true });
+          window.addEventListener("keydown", resumeAll, { once: true });
+        }
+      });
+  }, []);
 
   // ── Helper to update remote MediaStream with a fresh reference ─────────────
   const updateRemoteStream = useCallback((peerId, track, remove = false) => {
@@ -296,7 +338,7 @@ export default function useVoiceCall({ socket }) {
           `[VoiceCall] Remote ${track.kind} track received from ${peerId} (id=${track.id}, readyState=${track.readyState}, muted=${track.muted})`
         );
 
-        const updatedStream = updateRemoteStream(peerId, track, false);
+        updateRemoteStream(peerId, track, false);
 
         // Dedicated background audio element for smooth, echo-free incoming sound
         if (track.kind === "audio") {
@@ -309,11 +351,10 @@ export default function useVoiceCall({ socket }) {
             document.body.appendChild(audio);
             audioElementsRef.current.set(peerId, audio);
           }
-          audio.srcObject = updatedStream;
-          audio.muted = isDeafenedRef.current;
-          audio.play().catch((err) => {
-            console.warn("[VoiceCall] Audio auto-play error:", err.message);
-          });
+          // Use a dedicated audio-only MediaStream so video tracks never interfere
+          audio.srcObject = new MediaStream([track]);
+          console.log(`[VoiceCall][Audio] Attached remote audio stream for ${peerId}`);
+          playRemoteAudio(peerId, audio);
         }
 
         track.onended = () => {
@@ -329,6 +370,12 @@ export default function useVoiceCall({ socket }) {
         track.onunmute = () => {
           console.log(`[VoiceCall] Remote ${track.kind} track unmuted from ${peerId}`);
           updateRemoteStream(peerId, track, false);
+          if (track.kind === "audio") {
+            const audio = audioElementsRef.current.get(peerId);
+            if (audio && audio.paused) {
+              playRemoteAudio(peerId, audio);
+            }
+          }
         };
       };
 
@@ -397,7 +444,7 @@ export default function useVoiceCall({ socket }) {
 
       return pc;
     },
-    [socket, closePeer, updateRemoteStream]
+    [socket, closePeer, updateRemoteStream, playRemoteAudio]
   );
 
   // ── Setup Voice Activity (Speaking) Detection ──────────────────────────────
@@ -408,6 +455,9 @@ export default function useVoiceCall({ socket }) {
         if (!AudioCtx) return;
 
         const audioCtx = new AudioCtx();
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
         audioContextRef.current = audioCtx;
 
         const source = audioCtx.createMediaStreamSource(stream);
@@ -502,12 +552,20 @@ export default function useVoiceCall({ socket }) {
           }
         }
 
+        const audioTracks = stream.getAudioTracks();
+        audioTracks.forEach((t) => {
+          t.enabled = true;
+        });
+
+        const modeTag = actualVideo ? "[Video]" : "[Voice]";
         console.log(
-          `[VoiceCall] Local media obtained: audioTracks=${stream.getAudioTracks().length}, videoTracks=${stream.getVideoTracks().length}`
+          `[VoiceCall]${modeTag} Local media obtained: audioTracks=${audioTracks.length} (enabled=${audioTracks.map((t) => t.enabled).join(",")}), videoTracks=${stream.getVideoTracks().length}`
         );
 
         localStreamRef.current = stream;
         setLocalStream(stream);
+        setIsMuted(false);
+        isMutedRef.current = false;
         setIsVideoEnabled(actualVideo);
         setCallMode(actualVideo ? "video" : "voice");
         setupAudioAnalysis(stream);
@@ -555,6 +613,8 @@ export default function useVoiceCall({ socket }) {
       track.enabled = !nextMuted;
     });
     setIsMuted(nextMuted);
+    isMutedRef.current = nextMuted;
+    console.log(`[VoiceCall][Audio] Microphone ${nextMuted ? "muted" : "unmuted"}`);
     socket?.emit("voice-call-mute", { muted: nextMuted });
   }, [isMuted, socket]);
 
