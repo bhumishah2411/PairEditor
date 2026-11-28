@@ -294,6 +294,48 @@ app.get("/api/room/new", (_req, res) => {
 app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
 
 /**
+ * ICE / STUN / TURN server configuration for WebRTC.
+ * Reads optional TURN credentials from environment variables so secrets are
+ * never hardcoded or exposed in the client bundle.
+ */
+app.get("/api/ice-servers", (_req, res) => {
+  const stunEnv = process.env.STUN_URLS || "";
+  const stunUrls = stunEnv
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+
+  const iceServers = (
+    stunUrls.length > 0
+      ? stunUrls
+      : [
+          "stun:stun.l.google.com:19302",
+          "stun:stun1.l.google.com:19302",
+          "stun:stun2.l.google.com:19302",
+        ]
+  ).map((urls) => ({ urls }));
+
+  const turnUrlsRaw = process.env.TURN_URLS || process.env.TURN_URL || "";
+  const turnUrls = turnUrlsRaw
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+
+  if (turnUrls.length > 0) {
+    const turnEntry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
+    if (process.env.TURN_USERNAME) {
+      turnEntry.username = process.env.TURN_USERNAME;
+    }
+    if (process.env.TURN_CREDENTIAL) {
+      turnEntry.credential = process.env.TURN_CREDENTIAL;
+    }
+    iceServers.push(turnEntry);
+  }
+
+  res.json({ iceServers });
+});
+
+/**
  * Download everything in the shared room workspace as a .zip.
  */
 app.get("/api/room/:roomId/download", (req, res) => {
@@ -1916,6 +1958,7 @@ io.on("connection", (socket) => {
       video: Boolean(payload?.video),
     };
     room.voiceParticipants.set(socket.id, participant);
+    console.log(`[voice:${roomId}] ${user.name} (${socket.id}) joined call (video=${participant.video}, existing=${existingParticipants.length})`);
 
     // Broadcast new joiner to others in the room
     socket.to(roomId).emit("voice-call-user-joined", participant);
@@ -1924,6 +1967,13 @@ io.on("connection", (socket) => {
 
   socket.on("voice-call-signal", ({ to, signal }) => {
     if (!to || !signal) return;
+    const roomId = socket.roomId;
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    if (!room || !room.users.has(to)) {
+      console.warn(`[voice:${roomId || "?"}] Dropped signal (${signal.type}) from ${socket.id} to unknown/other-room peer ${to}`);
+      return;
+    }
     io.to(to).emit("voice-call-signal", {
       from: socket.id,
       signal,

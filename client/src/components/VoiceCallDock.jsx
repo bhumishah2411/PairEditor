@@ -43,20 +43,31 @@ function VideoTile({
 }) {
   const videoRef = useRef(null);
 
-  useEffect(() => {
-    const videoEl = videoRef.current;
-    if (!videoEl) return;
-    if (stream && videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream;
-    }
-  }, [stream]);
-
   const hasVideoTrack =
     stream &&
     stream.getVideoTracks().some(
       (t) => t.readyState === "live" && t.enabled
     );
   const showVideo = !isVideoOff && hasVideoTrack;
+
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    if (stream && showVideo) {
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+        console.log(`[VoiceCall] Attached ${isLocal ? "local" : "remote"} stream to video element for ${name}`);
+      }
+      videoEl.play().catch((err) => {
+        if (err.name !== "AbortError") {
+          console.warn(`[VoiceCall] Video playback error (${name}):`, err.message);
+        }
+      });
+    } else if (!stream && videoEl.srcObject) {
+      videoEl.srcObject = null;
+    }
+  }, [stream, showVideo, isLocal, name]);
 
   return (
     <div
@@ -66,17 +77,16 @@ function VideoTile({
           : "border-line/70"
       }`}
     >
-      {showVideo ? (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          className={`w-full h-full object-cover ${
-            isMirrored ? "scale-x-[-1]" : ""
-          }`}
-        />
-      ) : (
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        className={`w-full h-full object-cover ${
+          isMirrored ? "scale-x-[-1]" : ""
+        } ${showVideo ? "block" : "hidden"}`}
+      />
+      {!showVideo && (
         <div className="flex flex-col items-center justify-center gap-1.5 p-3 text-center select-none">
           <div
             className={`w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm text-canvas shadow transition-all ${

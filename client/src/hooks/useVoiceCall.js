@@ -1,28 +1,53 @@
 /**
  * useVoiceCall – Production-ready multi-user WebRTC Voice & Video Calling hook.
- * Uses native RTCPeerConnection mesh with public STUN servers.
+ * Uses native RTCPeerConnection mesh with STUN + optional TURN servers.
  * Relays signaling over the existing Socket.IO connection.
  * Features:
  *   - Live audio and video calling between room participants
  *   - Instant camera on/off toggling with hardware LED deactivation
  *   - Local preview stream & reactive remote streams map
- *   - Automatic ICE candidate queueing (zero dropped connections)
- *   - Microphone mute/unmute
- *   - Deafen support (mutes all incoming sound)
+ *   - Automatic ICE candidate queueing & polite-peer glare handling
+ *   - Dynamic ICE server config fetched from backend (/api/ice-servers)
+ *   - ICE restart recovery on transient/failed network transitions
+ *   - Microphone mute/unmute & deafen support
  *   - Local voice activity / volume analyzer for real-time speaking indicators
- *   - Detailed error reporting for permission denials and device errors
- *   - Clean disconnect & complete media stream teardown
  */
 import { useState, useEffect, useRef, useCallback } from "react";
 import toast from "react-hot-toast";
 
-const ICE_SERVERS = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" },
-    { urls: "stun:stun2.l.google.com:19302" },
-  ],
-};
+const SERVER_URL = import.meta.env.VITE_SERVER_URL || "http://localhost:3001";
+
+const DEFAULT_ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+];
+
+function getEnvIceServers() {
+  const servers = [...DEFAULT_ICE_SERVERS];
+  const turnUrl = import.meta.env.VITE_TURN_URL;
+  if (turnUrl) {
+    const entry = { urls: turnUrl };
+    if (import.meta.env.VITE_TURN_USERNAME) {
+      entry.username = import.meta.env.VITE_TURN_USERNAME;
+    }
+    if (import.meta.env.VITE_TURN_CREDENTIAL) {
+      entry.credential = import.meta.env.VITE_TURN_CREDENTIAL;
+    }
+    servers.push(entry);
+  }
+  return servers;
+}
+
+function findVideoTransceiver(pc) {
+  return pc
+    .getTransceivers()
+    .find(
+      (t) =>
+        t.sender?.track?.kind === "video" ||
+        t.receiver?.track?.kind === "video"
+    );
+}
 
 function formatMediaError(err, requestedVideo) {
   const name = err.name || "";
@@ -46,7 +71,7 @@ function formatMediaError(err, requestedVideo) {
   return msg || "Unable to access media devices.";
 }
 
-export default function useVoiceCall({ socket, roomId, currentUser }) {
+export default function useVoiceCall({ socket }) {
   const [isInCall, setIsInCall] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -62,17 +87,53 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
   const peerConnectionsRef = useRef(new Map()); // socketId -> RTCPeerConnection
   const audioElementsRef = useRef(new Map()); // socketId -> HTMLAudioElement
   const remoteStreamsRef = useRef(new Map()); // socketId -> MediaStream
-  const pendingCandidatesRef = useRef(new Map()); // socketId -> RTCIceCandidate[]
+  const pendingCandidatesRef = useRef(new Map()); // socketId -> RTCIceCandidateInit[]
+  const makingOfferRef = useRef(new Map()); // socketId -> boolean
+  const ignoreOfferRef = useRef(new Map()); // socketId -> boolean
+  const iceRestartAttemptsRef = useRef(new Map()); // socketId -> number
+  const iceConfigRef = useRef({ iceServers: getEnvIceServers() });
   const audioContextRef = useRef(null);
   const analyserRef = useRef(null);
   const speakingIntervalRef = useRef(null);
   const isSpeakingRef = useRef(false);
   const isDeafenedRef = useRef(false);
+  const isInCallRef = useRef(false);
+  const isMutedRef = useRef(false);
 
-  // Sync isDeafened ref for immediate use inside event listeners
+  // Keep refs in sync
   useEffect(() => {
     isDeafenedRef.current = isDeafened;
   }, [isDeafened]);
+
+  useEffect(() => {
+    isInCallRef.current = isInCall;
+  }, [isInCall]);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  // Fetch ICE / STUN / TURN config from backend (if configured)
+  const refreshIceConfig = useCallback(async () => {
+    try {
+      const res = await fetch(`${SERVER_URL}/api/ice-servers`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) {
+          iceConfigRef.current = { iceServers: data.iceServers };
+          console.log(
+            `[VoiceCall] Loaded ${data.iceServers.length} ICE server(s) from backend`
+          );
+        }
+      }
+    } catch (err) {
+      console.warn("[VoiceCall] Using fallback ICE servers:", err.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshIceConfig();
+  }, [refreshIceConfig]);
 
   // ── Clean up a single peer connection ──────────────────────────────────────
   const closePeer = useCallback((peerId) => {
@@ -81,6 +142,9 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
       pc.onicecandidate = null;
       pc.ontrack = null;
       pc.onnegotiationneeded = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.onsignalingstatechange = null;
       pc.close();
       peerConnectionsRef.current.delete(peerId);
     }
@@ -94,17 +158,24 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
     }
 
     pendingCandidatesRef.current.delete(peerId);
+    makingOfferRef.current.delete(peerId);
+    ignoreOfferRef.current.delete(peerId);
+    iceRestartAttemptsRef.current.delete(peerId);
     remoteStreamsRef.current.delete(peerId);
     setRemoteStreams(new Map(remoteStreamsRef.current));
   }, []);
 
   // ── Clean up all WebRTC connections & media tracks ────────────────────────
   const cleanupAll = useCallback(() => {
-    // Close all peer connections
-    peerConnectionsRef.current.forEach((_, peerId) => closePeer(peerId));
+    Array.from(peerConnectionsRef.current.keys()).forEach((peerId) =>
+      closePeer(peerId)
+    );
     peerConnectionsRef.current.clear();
     audioElementsRef.current.clear();
     pendingCandidatesRef.current.clear();
+    makingOfferRef.current.clear();
+    ignoreOfferRef.current.clear();
+    iceRestartAttemptsRef.current.clear();
     remoteStreamsRef.current.clear();
     setRemoteStreams(new Map());
 
@@ -125,229 +196,344 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
     }
     setLocalStream(null);
 
+    isInCallRef.current = false;
     setIsInCall(false);
     setIsConnecting(false);
     setIsVideoEnabled(false);
     setCallMode("voice");
   }, [closePeer]);
 
-  // ── Create or get RTCPeerConnection for a peer ─────────────────────────────
-  const createPeerConnection = useCallback((peerId) => {
-    if (peerConnectionsRef.current.has(peerId)) {
-      return peerConnectionsRef.current.get(peerId);
-    }
+  // ── Helper to update remote MediaStream with a fresh reference ─────────────
+  const updateRemoteStream = useCallback((peerId, track, remove = false) => {
+    const existing = remoteStreamsRef.current.get(peerId);
+    const prevTracks = existing ? existing.getTracks() : [];
 
-    const pc = new RTCPeerConnection(ICE_SERVERS);
-    peerConnectionsRef.current.set(peerId, pc);
-    pendingCandidatesRef.current.set(peerId, []);
-
-    // 1. Add local audio tracks if available
-    if (localStreamRef.current) {
-      localStreamRef.current.getAudioTracks().forEach((track) => {
-        pc.addTrack(track, localStreamRef.current);
-      });
-    }
-
-    // 2. Add local video track if available; otherwise add a video transceiver
-    // so video m-line is pre-negotiated and replaceTrack works seamlessly later.
-    const videoTracks = localStreamRef.current ? localStreamRef.current.getVideoTracks() : [];
-    if (videoTracks.length > 0) {
-      videoTracks.forEach((track) => {
-        pc.addTrack(track, localStreamRef.current);
-      });
+    let nextTracks;
+    if (remove) {
+      nextTracks = prevTracks.filter((t) => t.id !== track.id);
     } else {
-      try {
-        pc.addTransceiver("video", { direction: "sendrecv" });
-      } catch (e) {
-        console.warn("[VoiceCall] Transceiver add warning:", e);
-      }
+      // Replace any previous ended or same-id track, keep active tracks of other kinds
+      nextTracks = prevTracks.filter(
+        (t) =>
+          t.readyState !== "ended" &&
+          t.id !== track.id &&
+          t.kind !== track.kind
+      );
+      nextTracks.push(track);
     }
 
-    // 3. Send ICE candidates to peer
-    pc.onicecandidate = (event) => {
-      if (event.candidate && socket) {
-        socket.emit("voice-call-signal", {
-          to: peerId,
-          signal: { type: "candidate", candidate: event.candidate },
-        });
-      }
-    };
+    const updatedStream = new MediaStream(nextTracks);
+    remoteStreamsRef.current.set(peerId, updatedStream);
+    setRemoteStreams(new Map(remoteStreamsRef.current));
+    return updatedStream;
+  }, []);
 
-    // 4. Receive remote audio/video tracks
-    pc.ontrack = (event) => {
-      const stream = event.streams[0] || new MediaStream([event.track]);
-
-      let existing = remoteStreamsRef.current.get(peerId);
-      if (!existing) {
-        existing = stream;
-        remoteStreamsRef.current.set(peerId, existing);
-      } else {
-        if (!existing.getTracks().includes(event.track)) {
-          existing.addTrack(event.track);
-        }
-      }
-
-      // Dedicated background audio element for smooth, echo-free incoming sound
-      if (event.track.kind === "audio") {
-        let audio = audioElementsRef.current.get(peerId);
-        if (!audio) {
-          audio = document.createElement("audio");
-          audio.autoplay = true;
-          audio.playsInline = true;
-          audio.style.display = "none";
-          document.body.appendChild(audio);
-          audioElementsRef.current.set(peerId, audio);
-        }
-        audio.srcObject = existing;
-        audio.muted = isDeafenedRef.current;
-        audio.play().catch((err) => {
-          console.warn("[VoiceCall] auto-play error:", err.message);
-        });
-      }
-
-      event.track.onended = () => {
-        setRemoteStreams(new Map(remoteStreamsRef.current));
-      };
-
-      event.track.onmute = () => {
-        setRemoteStreams(new Map(remoteStreamsRef.current));
-      };
-
-      event.track.onunmute = () => {
-        setRemoteStreams(new Map(remoteStreamsRef.current));
-      };
-
-      setRemoteStreams(new Map(remoteStreamsRef.current));
-    };
-
-    // 5. Connection state logging & cleanup on disconnect
-    pc.onconnectionstatechange = () => {
+  // ── Create or get RTCPeerConnection for a peer ─────────────────────────────
+  const createPeerConnection = useCallback(
+    (peerId) => {
+      const existingPc = peerConnectionsRef.current.get(peerId);
       if (
-        pc.connectionState === "disconnected" ||
-        pc.connectionState === "failed" ||
-        pc.connectionState === "closed"
+        existingPc &&
+        existingPc.connectionState !== "closed" &&
+        existingPc.signalingState !== "closed"
       ) {
+        return existingPc;
+      }
+      if (existingPc) {
         closePeer(peerId);
       }
-    };
 
-    return pc;
-  }, [socket, closePeer]);
+      const pc = new RTCPeerConnection(iceConfigRef.current);
+      peerConnectionsRef.current.set(peerId, pc);
+      pendingCandidatesRef.current.set(peerId, []);
+      makingOfferRef.current.set(peerId, false);
+      ignoreOfferRef.current.set(peerId, false);
+      iceRestartAttemptsRef.current.set(peerId, 0);
+      console.log("[VoiceCall] PeerConnection created for:", peerId);
 
-  // ── Setup Voice Activity (Speaking) Detection ──────────────────────────────
-  const setupAudioAnalysis = useCallback((stream) => {
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-
-      const audioCtx = new AudioCtx();
-      audioContextRef.current = audioCtx;
-
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.4;
-      source.connect(analyser);
-      analyserRef.current = analyser;
-
-      const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-      speakingIntervalRef.current = setInterval(() => {
-        if (!analyserRef.current || isMuted) {
-          if (isSpeakingRef.current) {
-            isSpeakingRef.current = false;
-            socket?.emit("voice-call-speaking", { speaking: false });
-          }
-          return;
-        }
-
-        analyserRef.current.getByteFrequencyData(dataArray);
-        let sum = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          sum += dataArray[i];
-        }
-        const avg = sum / dataArray.length;
-        const nowSpeaking = avg > 14; // Threshold for vocal energy
-
-        if (nowSpeaking !== isSpeakingRef.current) {
-          isSpeakingRef.current = nowSpeaking;
-          socket?.emit("voice-call-speaking", { speaking: nowSpeaking });
-        }
-      }, 120);
-    } catch (err) {
-      console.warn("[VoiceCall] Audio analysis setup error:", err);
-    }
-  }, [socket, isMuted]);
-
-  // ── Join Call (Voice or Video) ─────────────────────────────────────────────
-  const joinCall = useCallback(async ({ video = false } = {}) => {
-    if (isInCall || isConnecting || !socket) return;
-    setIsConnecting(true);
-
-    let stream = null;
-    let actualVideo = false;
-
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("WebRTC media calling is not supported in this browser.");
+      // 1. Add local audio tracks if available
+      if (localStreamRef.current) {
+        localStreamRef.current.getAudioTracks().forEach((track) => {
+          pc.addTrack(track, localStreamRef.current);
+        });
       }
 
-      // Try capturing audio + optional video
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-          video: video
-            ? { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" }
-            : false,
+      // 2. Add local video track if available; otherwise add a video transceiver
+      // so video m-line is pre-negotiated and replaceTrack works seamlessly later.
+      const videoTracks = localStreamRef.current
+        ? localStreamRef.current.getVideoTracks()
+        : [];
+      if (videoTracks.length > 0) {
+        videoTracks.forEach((track) => {
+          pc.addTrack(track, localStreamRef.current);
         });
-        actualVideo = Boolean(video && stream.getVideoTracks().length > 0);
+      } else {
+        try {
+          pc.addTransceiver("video", { direction: "sendrecv" });
+        } catch (e) {
+          console.warn("[VoiceCall] Transceiver add warning:", e);
+        }
+      }
+
+      // 3. Send ICE candidates to peer
+      pc.onicecandidate = (event) => {
+        if (event.candidate && socket) {
+          console.log(
+            `[VoiceCall] Sending ICE candidate (${event.candidate.type || "host"}) to:`,
+            peerId
+          );
+          socket.emit("voice-call-signal", {
+            to: peerId,
+            signal: { type: "candidate", candidate: event.candidate },
+          });
+        }
+      };
+
+      // 4. Receive remote audio/video tracks
+      pc.ontrack = (event) => {
+        const track = event.track;
+        console.log(
+          `[VoiceCall] Remote ${track.kind} track received from ${peerId} (id=${track.id}, readyState=${track.readyState}, muted=${track.muted})`
+        );
+
+        const updatedStream = updateRemoteStream(peerId, track, false);
+
+        // Dedicated background audio element for smooth, echo-free incoming sound
+        if (track.kind === "audio") {
+          let audio = audioElementsRef.current.get(peerId);
+          if (!audio) {
+            audio = document.createElement("audio");
+            audio.autoplay = true;
+            audio.playsInline = true;
+            audio.style.display = "none";
+            document.body.appendChild(audio);
+            audioElementsRef.current.set(peerId, audio);
+          }
+          audio.srcObject = updatedStream;
+          audio.muted = isDeafenedRef.current;
+          audio.play().catch((err) => {
+            console.warn("[VoiceCall] Audio auto-play error:", err.message);
+          });
+        }
+
+        track.onended = () => {
+          console.log(`[VoiceCall] Remote ${track.kind} track ended from ${peerId}`);
+          updateRemoteStream(peerId, track, true);
+        };
+
+        track.onmute = () => {
+          console.log(`[VoiceCall] Remote ${track.kind} track muted from ${peerId}`);
+          setRemoteStreams(new Map(remoteStreamsRef.current));
+        };
+
+        track.onunmute = () => {
+          console.log(`[VoiceCall] Remote ${track.kind} track unmuted from ${peerId}`);
+          updateRemoteStream(peerId, track, false);
+        };
+      };
+
+      // 5. Signaling & ICE state monitoring with recovery
+      pc.onsignalingstatechange = () => {
+        console.log(
+          `[VoiceCall] Signaling state (${peerId}): ${pc.signalingState}`
+        );
+      };
+
+      const attemptIceRestart = async () => {
+        const attempts = iceRestartAttemptsRef.current.get(peerId) || 0;
+        if (attempts >= 2) {
+          console.error(
+            `[VoiceCall] ICE recovery failed after ${attempts} attempts for ${peerId}`
+          );
+          toast.error("Video connection failed. Check network or TURN server settings.");
+          closePeer(peerId);
+          return;
+        }
+        iceRestartAttemptsRef.current.set(peerId, attempts + 1);
+        console.warn(
+          `[VoiceCall] Attempting ICE restart #${attempts + 1} for ${peerId}`
+        );
+        try {
+          makingOfferRef.current.set(peerId, true);
+          const offer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(offer);
+          socket?.emit("voice-call-signal", {
+            to: peerId,
+            signal: { type: "offer", sdp: pc.localDescription },
+          });
+        } catch (err) {
+          console.warn("[VoiceCall] ICE restart error:", err);
+        } finally {
+          makingOfferRef.current.set(peerId, false);
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        console.log(
+          `[VoiceCall] ICE connection state (${peerId}): ${pc.iceConnectionState}`
+        );
+        if (
+          pc.iceConnectionState === "connected" ||
+          pc.iceConnectionState === "completed"
+        ) {
+          iceRestartAttemptsRef.current.set(peerId, 0);
+        } else if (pc.iceConnectionState === "failed") {
+          attemptIceRestart();
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        console.log(
+          `[VoiceCall] Connection state (${peerId}): ${pc.connectionState}`
+        );
+        if (pc.connectionState === "connected") {
+          iceRestartAttemptsRef.current.set(peerId, 0);
+        } else if (pc.connectionState === "failed") {
+          attemptIceRestart();
+        } else if (pc.connectionState === "closed") {
+          closePeer(peerId);
+        }
+      };
+
+      return pc;
+    },
+    [socket, closePeer, updateRemoteStream]
+  );
+
+  // ── Setup Voice Activity (Speaking) Detection ──────────────────────────────
+  const setupAudioAnalysis = useCallback(
+    (stream) => {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+
+        const audioCtx = new AudioCtx();
+        audioContextRef.current = audioCtx;
+
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.4;
+        source.connect(analyser);
+        analyserRef.current = analyser;
+
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+        speakingIntervalRef.current = setInterval(() => {
+          if (!analyserRef.current || isMutedRef.current) {
+            if (isSpeakingRef.current) {
+              isSpeakingRef.current = false;
+              socket?.emit("voice-call-speaking", { speaking: false });
+            }
+            return;
+          }
+
+          analyserRef.current.getByteFrequencyData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            sum += dataArray[i];
+          }
+          const avg = sum / dataArray.length;
+          const nowSpeaking = avg > 14;
+
+          if (nowSpeaking !== isSpeakingRef.current) {
+            isSpeakingRef.current = nowSpeaking;
+            socket?.emit("voice-call-speaking", { speaking: nowSpeaking });
+          }
+        }, 120);
       } catch (err) {
-        if (video) {
-          console.warn("[VoiceCall] Video capture failed, trying audio-only fallback:", err);
-          toast(formatMediaError(err, true) + " Joining with audio only...", { icon: "⚠️" });
+        console.warn("[VoiceCall] Audio analysis setup error:", err);
+      }
+    },
+    [socket]
+  );
+
+  // ── Join Call (Voice or Video) ─────────────────────────────────────────────
+  const joinCall = useCallback(
+    async ({ video = false } = {}) => {
+      if (isInCall || isConnecting || !socket) return;
+      setIsConnecting(true);
+
+      let stream = null;
+      let actualVideo = false;
+
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error(
+            "WebRTC media calling is not supported in this browser (HTTPS required)."
+          );
+        }
+
+        // Ensure latest ICE config is loaded before creating peer connections
+        await refreshIceConfig();
+
+        try {
           stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
               autoGainControl: true,
             },
-            video: false,
+            video: video
+              ? { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" }
+              : false,
           });
-          actualVideo = false;
-        } else {
-          throw err;
+          actualVideo = Boolean(video && stream.getVideoTracks().length > 0);
+        } catch (err) {
+          if (video) {
+            console.warn(
+              "[VoiceCall] Video capture failed, trying audio-only fallback:",
+              err
+            );
+            toast(formatMediaError(err, true) + " Joining with audio only...", {
+              icon: "⚠️",
+            });
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+              video: false,
+            });
+            actualVideo = false;
+          } else {
+            throw err;
+          }
         }
+
+        console.log(
+          `[VoiceCall] Local media obtained: audioTracks=${stream.getAudioTracks().length}, videoTracks=${stream.getVideoTracks().length}`
+        );
+
+        localStreamRef.current = stream;
+        setLocalStream(stream);
+        setIsVideoEnabled(actualVideo);
+        setCallMode(actualVideo ? "video" : "voice");
+        setupAudioAnalysis(stream);
+
+        isInCallRef.current = true;
+        setIsInCall(true);
+
+        // Notify server that we joined the call
+        socket.emit("voice-call-join", { video: actualVideo });
+
+        if (actualVideo) {
+          toast.success("Joined video call", { icon: "📹" });
+        } else {
+          toast.success("Joined voice call", { icon: "🎙️" });
+        }
+      } catch (err) {
+        console.error("[VoiceCall] Join error:", err);
+        toast.error(formatMediaError(err, video));
+        cleanupAll();
+      } finally {
+        setIsConnecting(false);
       }
+    },
+    [isInCall, isConnecting, socket, refreshIceConfig, setupAudioAnalysis, cleanupAll]
+  );
 
-      localStreamRef.current = stream;
-      setLocalStream(stream);
-      setIsVideoEnabled(actualVideo);
-      setCallMode(actualVideo ? "video" : "voice");
-      setupAudioAnalysis(stream);
-
-      // Notify server that we joined the call
-      socket.emit("voice-call-join", { video: actualVideo });
-      setIsInCall(true);
-
-      if (actualVideo) {
-        toast.success("Joined video call", { icon: "📹" });
-      } else {
-        toast.success("Joined voice call", { icon: "🎙️" });
-      }
-    } catch (err) {
-      console.error("[VoiceCall] Join error:", err);
-      toast.error(formatMediaError(err, video));
-      cleanupAll();
-    } finally {
-      setIsConnecting(false);
-    }
-  }, [isInCall, isConnecting, socket, setupAudioAnalysis, cleanupAll]);
-
-  // Aliases for convenience
   const startVideoCall = useCallback(() => joinCall({ video: true }), [joinCall]);
   const startVoiceCall = useCallback(() => joinCall({ video: false }), [joinCall]);
 
@@ -385,19 +571,21 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
         });
       }
 
-      // Replace track on all existing peer connections with null
-      peerConnectionsRef.current.forEach((pc) => {
-        const sender = pc
-          .getSenders()
-          .find((s) => s.track?.kind === "video" || s.kind === "video");
-        if (sender) {
-          sender.replaceTrack(null).catch((e) => console.warn(e));
+      // Replace track on all existing peer connections with null (keeps transceiver intact)
+      peerConnectionsRef.current.forEach((pc, peerId) => {
+        const transceiver = findVideoTransceiver(pc);
+        if (transceiver?.sender) {
+          transceiver.sender
+            .replaceTrack(null)
+            .catch((e) => console.warn(`[VoiceCall] replaceTrack(null) error (${peerId}):`, e));
         }
       });
 
       setIsVideoEnabled(false);
       setLocalStream(
-        localStreamRef.current ? new MediaStream(localStreamRef.current.getTracks()) : null
+        localStreamRef.current
+          ? new MediaStream(localStreamRef.current.getTracks())
+          : null
       );
       socket?.emit("voice-call-video", { video: false });
       toast("Camera turned off", { icon: "📷" });
@@ -417,23 +605,30 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
 
         // Update senders on all active peer connections
         for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
-          const sender = pc
-            .getSenders()
-            .find((s) => s.track?.kind === "video" || s.kind === "video");
-          if (sender) {
-            await sender.replaceTrack(newTrack).catch((e) => console.warn(e));
+          const transceiver = findVideoTransceiver(pc);
+          if (transceiver?.sender) {
+            if (transceiver.direction !== "sendrecv") {
+              transceiver.direction = "sendrecv";
+            }
+            await transceiver.sender
+              .replaceTrack(newTrack)
+              .catch((e) => console.warn(`[VoiceCall] replaceTrack error (${peerId}):`, e));
+            console.log(`[VoiceCall] Replaced video track on existing transceiver for ${peerId}`);
           } else {
             pc.addTrack(newTrack, localStreamRef.current);
-            // Trigger renegotiation if needed
             try {
+              makingOfferRef.current.set(peerId, true);
               const offer = await pc.createOffer();
               await pc.setLocalDescription(offer);
               socket?.emit("voice-call-signal", {
                 to: peerId,
-                signal: { type: "offer", sdp: offer },
+                signal: { type: "offer", sdp: pc.localDescription },
               });
+              console.log(`[VoiceCall] Sent renegotiation offer after camera-on to ${peerId}`);
             } catch (err) {
               console.warn("[VoiceCall] Offer after camera-on error:", err);
+            } finally {
+              makingOfferRef.current.set(peerId, false);
             }
           }
         }
@@ -460,114 +655,159 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
     });
   }, [isDeafened]);
 
-  // ── Socket event listeners ─────────────────────────────────────────────────
+  // ── Socket event listeners (stable, no isInCall dependency) ────────────────
   useEffect(() => {
     if (!socket) return;
 
-    // Receive current participants in call
     const handleParticipantsUpdate = (callUsers) => {
       setParticipants(Array.isArray(callUsers) ? callUsers : []);
     };
 
-    // User joined room call
     const handleUserJoined = (user) => {
+      console.log("[VoiceCall] Participant joined:", user.name, user.id);
       setParticipants((prev) => {
-        if (prev.some((p) => p.id === user.id)) return prev;
+        if (prev.some((p) => p.id === user.id)) {
+          return prev.map((p) => (p.id === user.id ? user : p));
+        }
         return [...prev, user];
       });
-      if (isInCall && user.id !== socket.id) {
+      if (isInCallRef.current && user.id !== socket.id) {
         toast(`${user.name} joined the call`, { icon: user.video ? "📹" : "🎧" });
       }
     };
 
-    // User left room call
     const handleUserLeft = ({ id }) => {
+      console.log("[VoiceCall] Participant left:", id);
       setParticipants((prev) => prev.filter((p) => p.id !== id));
       closePeer(id);
     };
 
-    // User mute update
     const handleUserMuted = ({ id, muted }) => {
       setParticipants((prev) =>
         prev.map((p) => (p.id === id ? { ...p, muted } : p))
       );
     };
 
-    // User video status update
     const handleUserVideo = ({ id, video }) => {
       setParticipants((prev) =>
         prev.map((p) => (p.id === id ? { ...p, video: Boolean(video) } : p))
       );
     };
 
-    // User speaking update
     const handleUserSpeaking = ({ id, speaking }) => {
       setParticipants((prev) =>
         prev.map((p) => (p.id === id ? { ...p, speaking } : p))
       );
     };
 
-    // Existing call participants received upon joining call
-    // As the new joiner, initiate offer to each existing participant
+    // Existing call participants received upon joining call:
+    // As the new joiner, initiate an offer to each existing participant.
     const handleCallUsers = async (callUsers) => {
       if (!Array.isArray(callUsers)) return;
+      console.log(
+        `[VoiceCall] Received ${callUsers.length} existing call participant(s)`
+      );
       for (const peer of callUsers) {
         if (peer.id === socket.id) continue;
         try {
           const pc = createPeerConnection(peer.id);
+          makingOfferRef.current.set(peer.id, true);
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
+          console.log("[VoiceCall] Offer created & sent to:", peer.id);
           socket.emit("voice-call-signal", {
             to: peer.id,
-            signal: { type: "offer", sdp: offer },
+            signal: { type: "offer", sdp: pc.localDescription },
           });
         } catch (err) {
           console.warn("[VoiceCall] Error creating offer to", peer.id, err);
+        } finally {
+          makingOfferRef.current.set(peer.id, false);
         }
       }
     };
 
-    // Handle incoming WebRTC signal (offer, answer, candidate)
+    // Handle incoming WebRTC signal (offer, answer, candidate) with polite-peer glare handling
     const handleCallSignal = async ({ from, signal }) => {
-      if (!signal || !from) return;
+      if (!signal || !from || from === socket.id) return;
+      if (!isInCallRef.current) return;
 
       try {
         const pc = createPeerConnection(from);
+        const isPolite = socket.id < from;
 
         if (signal.type === "offer") {
+          const offerCollision =
+            makingOfferRef.current.get(from) || pc.signalingState !== "stable";
+
+          const ignoreOffer = !isPolite && offerCollision;
+          ignoreOfferRef.current.set(from, ignoreOffer);
+          if (ignoreOffer) {
+            console.warn(
+              `[VoiceCall] Ignoring colliding offer from ${from} (impolite peer)`
+            );
+            return;
+          }
+
+          if (offerCollision && isPolite) {
+            console.log(
+              `[VoiceCall] Rolling back local offer for colliding offer from ${from} (polite peer)`
+            );
+            await pc.setLocalDescription({ type: "rollback" });
+          }
+
+          console.log("[VoiceCall] Offer received from:", from);
           await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
 
           // Flush queued candidates
           const queued = pendingCandidatesRef.current.get(from) || [];
           for (const cand of queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            await pc
+              .addIceCandidate(new RTCIceCandidate(cand))
+              .catch((e) => console.warn("[VoiceCall] Queued ICE error:", e));
           }
           pendingCandidatesRef.current.set(from, []);
 
-          // Create answer
+          // Create and send answer
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
+          console.log("[VoiceCall] Answer created & sent to:", from);
           socket.emit("voice-call-signal", {
             to: from,
-            signal: { type: "answer", sdp: answer },
+            signal: { type: "answer", sdp: pc.localDescription },
           });
         } else if (signal.type === "answer") {
-          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          console.log("[VoiceCall] Answer received from:", from);
+          if (pc.signalingState === "have-local-offer") {
+            await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
 
-          // Flush queued candidates
-          const queued = pendingCandidatesRef.current.get(from) || [];
-          for (const cand of queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            // Flush queued candidates
+            const queued = pendingCandidatesRef.current.get(from) || [];
+            for (const cand of queued) {
+              await pc
+                .addIceCandidate(new RTCIceCandidate(cand))
+                .catch((e) => console.warn("[VoiceCall] Queued ICE error:", e));
+            }
+            pendingCandidatesRef.current.set(from, []);
+          } else {
+            console.warn(
+              `[VoiceCall] Ignored answer from ${from} in signalingState=${pc.signalingState}`
+            );
           }
-          pendingCandidatesRef.current.set(from, []);
-        } else if (signal.type === "candidate") {
+        } else if (signal.type === "candidate" && signal.candidate) {
+          console.log("[VoiceCall] ICE candidate received from:", from);
           if (!pc.remoteDescription) {
-            // Queue candidate until remote description is set
             const queued = pendingCandidatesRef.current.get(from) || [];
             queued.push(signal.candidate);
             pendingCandidatesRef.current.set(from, queued);
           } else {
-            await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {});
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+            } catch (err) {
+              if (!ignoreOfferRef.current.get(from)) {
+                console.warn("[VoiceCall] Error adding ICE candidate:", err);
+              }
+            }
           }
         }
       } catch (err) {
@@ -594,7 +834,7 @@ export default function useVoiceCall({ socket, roomId, currentUser }) {
       socket.off("voice-call-users", handleCallUsers);
       socket.off("voice-call-signal", handleCallSignal);
     };
-  }, [socket, isInCall, createPeerConnection, closePeer]);
+  }, [socket, createPeerConnection, closePeer]);
 
   // Clean up on component unmount
   useEffect(() => {
