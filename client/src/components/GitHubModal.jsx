@@ -130,15 +130,26 @@ export default function GitHubModal({
         token: token.trim() || undefined,
       });
 
-      setImportSuccess(`Successfully imported ${res.data.count} files from ${res.data.owner}/${res.data.repo}@${res.data.branch}`);
+      setImportSuccess({
+        count: res.data.count,
+        owner: res.data.owner,
+        repo: res.data.repo,
+        branch: res.data.branch,
+        summary: res.data.summary || null,
+        failedFiles: Array.isArray(res.data.failedFiles) ? res.data.failedFiles : [],
+      });
       localStorage.setItem("paireditor_github_last_repo", `${res.data.owner}/${res.data.repo}`);
       setPushOwnerRepo(`${res.data.owner}/${res.data.repo}`);
       setPullOwnerRepo(`${res.data.owner}/${res.data.repo}`);
       setPushBranch(res.data.branch);
       setPullBranch(res.data.branch);
     } catch (err) {
-      const msg = err.response?.data?.error || err.message || "Failed to import repository.";
-      setImportError(msg);
+      const data = err.response?.data;
+      const baseMsg = data?.error || err.message || "Failed to import repository.";
+      const failedList = Array.isArray(data?.failedFiles) && data.failedFiles.length > 0
+        ? ` Failed: ${data.failedFiles.slice(0, 5).map((f) => `${f.path} (${f.reason})`).join("; ")}`
+        : "";
+      setImportError(`${baseMsg}${failedList}`);
     } finally {
       setIsImporting(false);
     }
@@ -448,9 +459,67 @@ export default function GitHubModal({
               )}
 
               {importSuccess && (
-                <div className="p-3 bg-signal/10 border border-signal/30 rounded-lg text-xs font-mono text-signal flex items-start gap-2">
-                  <Check size={14} className="shrink-0 mt-0.5" />
-                  <span>{importSuccess}</span>
+                <div className="space-y-2">
+                  <div className="p-3 bg-signal/10 border border-signal/30 rounded-lg text-xs font-mono text-signal space-y-1.5">
+                    <div className="flex items-start gap-2">
+                      <Check size={14} className="shrink-0 mt-0.5" />
+                      <span>
+                        Imported <strong>{importSuccess.count}</strong>
+                        {importSuccess.summary?.totalEntries != null
+                          ? ` of ${importSuccess.summary.totalEntries}`
+                          : ""}{" "}
+                        {importSuccess.count === 1 ? "file" : "files"} from{" "}
+                        {importSuccess.owner}/{importSuccess.repo}@{importSuccess.branch}
+                        {importSuccess.summary?.totalBytes != null && (
+                          <span className="text-paper-muted">
+                            {" "}
+                            ({(importSuccess.summary.totalBytes / 1024).toFixed(1)} KB)
+                          </span>
+                        )}
+                      </span>
+                    </div>
+
+                    {importSuccess.summary?.skipped?.total > 0 && (
+                      <div className="pl-5 text-[11px] text-paper-muted leading-relaxed">
+                        Skipped {importSuccess.summary.skipped.total}:{" "}
+                        {[
+                          importSuccess.summary.skipped.ignored > 0 &&
+                            `${importSuccess.summary.skipped.ignored} ignored`,
+                          importSuccess.summary.skipped.tooLarge > 0 &&
+                            `${importSuccess.summary.skipped.tooLarge} >250KB`,
+                          importSuccess.summary.skipped.binary > 0 &&
+                            `${importSuccess.summary.skipped.binary} binary`,
+                          importSuccess.summary.skipped.symlinks > 0 &&
+                            `${importSuccess.summary.skipped.symlinks} symlinks`,
+                          importSuccess.summary.skipped.unsafePath > 0 &&
+                            `${importSuccess.summary.skipped.unsafePath} unsafe paths`,
+                          importSuccess.summary.skipped.limitReached > 0 &&
+                            `${importSuccess.summary.skipped.limitReached} over ${importSuccess.summary.limits?.maxFiles || 300}-file limit`,
+                        ]
+                          .filter(Boolean)
+                          .join(", ")}
+                      </div>
+                    )}
+                  </div>
+
+                  {importSuccess.failedFiles?.length > 0 && (
+                    <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs font-mono text-amber-300 space-y-1">
+                      <div className="flex items-start gap-2 font-semibold">
+                        <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                        <span>
+                          {importSuccess.failedFiles.length}{" "}
+                          {importSuccess.failedFiles.length === 1 ? "file failed" : "files failed"} to extract:
+                        </span>
+                      </div>
+                      <ul className="pl-5 space-y-0.5 text-[11px] text-amber-200/90 max-h-28 overflow-y-auto">
+                        {importSuccess.failedFiles.map((f, idx) => (
+                          <li key={`${f.path}-${idx}`} className="truncate" title={`${f.path}: ${f.reason}`}>
+                            • {f.path}: {f.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
 
