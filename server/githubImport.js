@@ -518,6 +518,86 @@ async function extractRepoFilesFromZipBuffer(zipBuffer, options = {}) {
 }
 
 /**
+ * Resolve default branch for a public GitHub repository without hitting api.github.com
+ * (avoids shared-IP 60 req/hr REST API rate limits on cloud hosts like Render).
+ */
+async function resolveDefaultBranchPublic(owner, repo, signal) {
+  const infoRefsUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git/info/refs?service=git-upload-pack`;
+  const res = await fetch(infoRefsUrl, {
+    headers: { "User-Agent": "git/2.40.0" },
+    redirect: "follow",
+    signal,
+  });
+
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    throw new GitHubImportError(
+      `Repository '${owner}/${repo}' not found. If it is private, please provide a GitHub Personal Access Token.`,
+      404
+    );
+  }
+
+  if (!res.ok) {
+    throw new GitHubImportError(
+      `Failed to inspect repository '${owner}/${repo}' (HTTP ${res.status}).`,
+      res.status >= 400 && res.status < 600 ? res.status : 502
+    );
+  }
+
+  const bodyText = await res.text();
+  const symrefMatch = bodyText.match(/symref=HEAD:refs\/heads\/([^\s\0]+)/);
+  if (symrefMatch && symrefMatch[1]) {
+    return symrefMatch[1];
+  }
+
+  // Empty repositories have no HEAD symref
+  if (!/refs\/heads\//.test(bodyText)) {
+    throw new GitHubImportError(`Repository '${owner}/${repo}' appears to be empty.`, 400);
+  }
+
+  return "main";
+}
+
+/**
+ * Download a public GitHub repository ZIP archive directly from codeload/github archive URLs
+ * without consuming api.github.com REST API rate-limit quota.
+ */
+async function fetchPublicArchiveZip(owner, repo, branch, signal) {
+  const encodedOwner = encodeURIComponent(owner);
+  const encodedRepo = encodeURIComponent(repo);
+  const encodedRef = branch.split("/").map(encodeURIComponent).join("/");
+
+  const candidates = [
+    `https://codeload.github.com/${encodedOwner}/${encodedRepo}/zip/refs/heads/${encodedRef}`,
+    `https://github.com/${encodedOwner}/${encodedRepo}/archive/${encodedRef}.zip`,
+  ];
+
+  let lastRes = null;
+  for (const url of candidates) {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "PairEditor-App" },
+      redirect: "follow",
+      signal,
+    });
+    if (res.ok) return res;
+    lastRes = res;
+    await res.body?.cancel().catch(() => {});
+    if (res.status !== 404) break;
+  }
+
+  if (lastRes && (lastRes.status === 404 || lastRes.status === 401 || lastRes.status === 403)) {
+    throw new GitHubImportError(
+      `Branch '${branch}' or repository '${owner}/${repo}' was not found. If the repository is private, provide a valid Personal Access Token.`,
+      404
+    );
+  }
+
+  throw new GitHubImportError(
+    `Failed to download repository archive from GitHub (HTTP ${lastRes?.status || 502}).`,
+    lastRes && lastRes.status >= 400 && lastRes.status < 600 ? lastRes.status : 502
+  );
+}
+
+/**
  * Download a GitHub repository ZIP archive with size limits and timeout.
  */
 async function downloadGitHubZipBuffer({
@@ -536,41 +616,50 @@ async function downloadGitHubZipBuffer({
   const timer = setTimeout(() => controller.abort(new Error("GitHub request timed out")), timeoutMs);
 
   try {
-    // 1. Resolve default branch if not explicitly specified (1 API call)
-    if (!resolvedBranch) {
-      const repoUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
-      const repoRes = await fetch(repoUrl, { headers, signal: controller.signal });
-      if (!repoRes.ok) {
-        throw await buildGitHubHttpError(repoRes, {
+    let zipRes;
+
+    if (hasToken) {
+      // Authenticated flow via api.github.com (supports private repos + 5,000 req/hr per token)
+      if (!resolvedBranch) {
+        const repoUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+        const repoRes = await fetch(repoUrl, { headers, signal: controller.signal });
+        if (!repoRes.ok) {
+          throw await buildGitHubHttpError(repoRes, {
+            owner,
+            repo,
+            branch: null,
+            hasToken,
+            context: "repo",
+          });
+        }
+        const repoData = await repoRes.json();
+        resolvedBranch = repoData.default_branch || "main";
+      }
+
+      const encodedRef = resolvedBranch.split("/").map(encodeURIComponent).join("/");
+      const zipApiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zipball/${encodedRef}`;
+
+      zipRes = await fetch(zipApiUrl, {
+        headers,
+        redirect: "follow",
+        signal: controller.signal,
+      });
+
+      if (!zipRes.ok) {
+        throw await buildGitHubHttpError(zipRes, {
           owner,
           repo,
-          branch: null,
+          branch: resolvedBranch,
           hasToken,
-          context: "repo",
+          context: "zipball",
         });
       }
-      const repoData = await repoRes.json();
-      resolvedBranch = repoData.default_branch || "main";
-    }
-
-    // 2. Download repository ZIP archive (1 API call; follows 302 to codeload.github.com)
-    const encodedRef = resolvedBranch.split("/").map(encodeURIComponent).join("/");
-    const zipApiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zipball/${encodedRef}`;
-
-    const zipRes = await fetch(zipApiUrl, {
-      headers,
-      redirect: "follow",
-      signal: controller.signal,
-    });
-
-    if (!zipRes.ok) {
-      throw await buildGitHubHttpError(zipRes, {
-        owner,
-        repo,
-        branch: resolvedBranch,
-        hasToken,
-        context: "zipball",
-      });
+    } else {
+      // Unauthenticated public repo flow: bypasses api.github.com's 60 req/hr shared-IP limit
+      if (!resolvedBranch) {
+        resolvedBranch = await resolveDefaultBranchPublic(owner, repo, controller.signal);
+      }
+      zipRes = await fetchPublicArchiveZip(owner, repo, resolvedBranch, controller.signal);
     }
 
     const contentLengthHeader = zipRes.headers.get("content-length");
